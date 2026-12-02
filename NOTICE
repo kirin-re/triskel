@@ -1,0 +1,14 @@
+This crate implements the region-based layout method described in:
+
+Jack Royer, Frédéric Tronel, and Yaëlle Vinçont.
+Towards Better CFG Layouts. Workshop on Binary Analysis Research, 2025.
+https://www.ndss-symposium.org/wp-content/uploads/bar2025-final11.pdf
+
+SESE detection follows Richard Johnson, David Pearson, and Keshav Pingali,
+The Program Structure Tree: Computing Control Regions in Linear Time (1994),
+and was developed with reference to Triskel's C++ SESE implementation:
+https://github.com/triskellib/triskel
+Copyright 2025 Jack Royer and the Triskel contributors.
+
+The reference implementation and this crate are licensed under MPL-2.0.
+See LICENSE for the license text.

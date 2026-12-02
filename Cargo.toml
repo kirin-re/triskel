@@ -1,0 +1,18 @@
+[package]
+name = "triskel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Region-based layouts for directed control-flow graphs"
+license = "MPL-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bench]]
+name = "layout"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
