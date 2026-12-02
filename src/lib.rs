@@ -1,5 +1,8 @@
 //! Region-based layouts for directed graphs.
 //!
+//! Uses `no_std` with `alloc`. An explicit entry places unreachable blocks below
+//! the main flow. Routes use distinct ports and leave space for edge labels.
+//!
 //! ```
 //! use triskel::{Graph, Options, layout};
 //! let mut graph = Graph::new();
@@ -16,6 +19,7 @@
 
 extern crate alloc;
 
+mod alignment;
 mod graph;
 mod layered;
 mod regions;
@@ -46,6 +50,10 @@ pub struct Rect {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Start at this node; blocks it cannot reach are placed below the main flow.
+    pub entry: Option<NodeId>,
+    /// Minimum vertical space before an edge bends at a node port.
+    pub port_stub_length: f64,
     pub node_spacing: f64,
     pub layer_spacing: f64,
     pub edge_spacing: f64,
@@ -61,6 +69,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            entry: None,
+            port_stub_length: 16.0,
             node_spacing: 32.0,
             layer_spacing: 48.0,
             edge_spacing: 12.0,
@@ -99,6 +109,8 @@ pub struct Region {
     pub entry: Option<EdgeId>,
     pub exit: Option<EdgeId>,
     pub bounds: Rect,
+    /// An internal edge returns to this region's entry node.
+    pub is_loop: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -131,6 +143,11 @@ struct Local {
 /// Computes a deterministic top-to-bottom layout without modifying the graph.
 /// Self-loops, parallel edges, disconnected components and closed cycles are supported.
 pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
+    if let Some(entry) = options.entry {
+        if entry.0 >= graph.node_count() {
+            return Err(Error::InvalidNode(entry));
+        }
+    }
     for (i, size) in graph.nodes.iter().enumerate() {
         if !size.width.is_finite()
             || !size.height.is_finite()
@@ -145,6 +162,7 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
         ("layer_spacing", options.layer_spacing, false),
         ("edge_spacing", options.edge_spacing, false),
         ("margin", options.margin, true),
+        ("port_stub_length", options.port_stub_length, true),
     ] {
         if !value.is_finite() || value < 0.0 || (!allow_zero && value == 0.0) {
             return Err(Error::InvalidOption(name));
@@ -155,14 +173,27 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
     }
     let n = graph.nodes.len();
     let mut edges = graph.edges.clone();
-    graph::normalize(n, &mut edges);
+    let reachable = options.entry.map_or_else(
+        || vec![true; n],
+        |entry| graph::reachable(n, &edges, entry.0),
+    );
+    graph::normalize(n, &mut edges, options.entry.map(|e| e.0));
     let mut tree = regions::decompose(n + 2, &edges, n);
-    tree.remove_trivial();
+    tree.compact(&reachable, &edges);
     let count = tree.regions.len();
     let mut local: Vec<_> = (0..count).map(|_| Local::default()).collect();
     let mut node_index = vec![0; n + 2];
     let mut child_index = vec![0; count];
     let mut depth = vec![0; count];
+    let mut region_band = vec![0; count];
+    for (v, &r) in tree.owner.iter().enumerate().take(n) {
+        region_band[r] = u8::from(!reachable[v]);
+    }
+    for r in (1..count).rev() {
+        if region_band[r] != 0 {
+            region_band[tree.regions[r].parent] = 1;
+        }
+    }
     for (r, region) in tree.regions.iter().enumerate() {
         if r > 0 {
             depth[r] = depth[region.parent] + 1;
@@ -174,6 +205,12 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
                 size,
                 input: size.width / 2.0,
                 output: size.width / 2.0,
+                node: v < n,
+                band: if r == 0 && v < n {
+                    u8::from(!reachable[v])
+                } else {
+                    0
+                },
             });
         }
         for &child in &region.children {
@@ -186,6 +223,16 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
             local[r].terminals = Some((input, input + 1));
         }
     }
+    let mut exit_region = tree.owner[n + 1];
+    while exit_region != 0 && tree.regions[exit_region].parent != 0 {
+        exit_region = tree.regions[exit_region].parent;
+    }
+    let exit_item = if exit_region == 0 {
+        node_index[n + 1]
+    } else {
+        child_index[exit_region]
+    };
+    local[0].terminals = Some((node_index[n], exit_item));
     let mut parts = vec![Vec::<(usize, usize)>::new(); edges.len()];
     let mut tail = Vec::new();
     for (e, &(a, b)) in edges.iter().enumerate() {
@@ -228,10 +275,18 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
                 size: drawing.size,
                 input: drawing.positions[input].x,
                 output: drawing.positions[output].x,
+                node: false,
+                band: if parent == 0 { region_band[r] } else { 0 },
             };
         }
         drawings[r] = Some(drawing);
     }
+    let mut last_descendant: Vec<_> = (0..count).collect();
+    for r in (1..count).rev() {
+        let p = tree.regions[r].parent;
+        last_descendant[p] = last_descendant[p].max(last_descendant[r]);
+    }
+    let incoming = graph::Adjacency::new(n, &graph.edges, true, false);
     let mut result = Layout {
         nodes: vec![Rect::default(); n],
         edges: Vec::with_capacity(graph.edges.len()),
@@ -253,7 +308,19 @@ pub fn layout(graph: &Graph, options: &Options) -> Result<Layout, Error> {
         let region = &tree.regions[r];
         let drawing = drawings[r].as_ref().unwrap();
         let origin = origins[r];
+        let header = if r == 0 {
+            options.entry.map(|e| e.0)
+        } else {
+            edges.get(region.entry).map(|e| e.1)
+        };
+        let is_loop = header.filter(|&v| v < n).is_some_and(|v| {
+            incoming.at(v).iter().any(|&e| {
+                let owner = tree.owner[graph.edges[e].0];
+                owner >= r && owner <= last_descendant[r] && (r != 0 || reachable[graph.edges[e].0])
+            })
+        });
         result.regions.push(Region {
+            is_loop,
             parent: (r != 0).then_some(region.parent),
             entry: (region.entry < graph.edges.len()).then_some(EdgeId(region.entry)),
             exit: (region.exit < graph.edges.len()).then_some(EdgeId(region.exit)),

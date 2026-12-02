@@ -1,4 +1,8 @@
-use crate::{Options, Point, Size, graph::Adjacency};
+use crate::{
+    Options, Point, Size,
+    alignment::{Alignment, port_offset},
+    graph::Adjacency,
+};
 use alloc::{collections::BinaryHeap, vec, vec::Vec};
 use core::cmp::Reverse;
 
@@ -7,6 +11,8 @@ pub(crate) struct Item {
     pub size: Size,
     pub input: f64,
     pub output: f64,
+    pub node: bool,
+    pub band: u8,
 }
 
 pub(crate) struct Drawing {
@@ -44,7 +50,10 @@ pub(crate) fn draw(
     let n = items.len();
     let adj = Adjacency::new(n, edges, false, false);
     let mut state = vec![0u8; n];
-    let mut back = vec![false; edges.len()];
+    let mut back: Vec<_> = edges
+        .iter()
+        .map(|&(a, b)| items[a].band > items[b].band && Some(b) != terminals.map(|t| t.1))
+        .collect();
     let mut order = Vec::with_capacity(n);
     let mut stack = Vec::new();
     let first = terminals.map_or(0, |(a, _)| a);
@@ -64,6 +73,9 @@ pub(crate) fn draw(
             let e = adj.at(*v)[*next];
             *next += 1;
             let w = edges[e].1;
+            if back[e] {
+                continue;
+            }
             if state[w] == 1 {
                 back[e] = true;
             } else if state[w] == 0 {
@@ -80,8 +92,30 @@ pub(crate) fn draw(
             }
         }
     }
+    let main_bottom = (0..n)
+        .filter(|&v| items[v].band == 0 && Some(v) != terminals.map(|t| t.1))
+        .map(|v| rank[v])
+        .max()
+        .unwrap_or(0);
+    let other_top = (0..n)
+        .filter(|&v| items[v].band == 1)
+        .map(|v| rank[v])
+        .min()
+        .unwrap_or(0);
+    for v in 0..n {
+        if items[v].band == 1 {
+            rank[v] = rank[v] - other_top + main_bottom + 1;
+        }
+    }
     if let Some((_, exit)) = terminals {
-        rank[exit] = rank.iter().copied().max().unwrap_or(0) + 1;
+        rank[exit] = rank
+            .iter()
+            .enumerate()
+            .filter(|&(v, _)| v != exit)
+            .map(|(_, &r)| r)
+            .max()
+            .unwrap_or(0)
+            + 1;
     }
     let layers_count = rank.iter().copied().max().unwrap_or(0) + 1;
     let mut sizes: Vec<_> = items.iter().map(|item| item.size).collect();
@@ -188,7 +222,17 @@ pub(crate) fn draw(
                 } else {
                     neighbors
                         .iter()
-                        .map(|&e| centers[if down { expanded[e].0 } else { expanded[e].1 }])
+                        .map(|&e| {
+                            if down {
+                                let a = expanded[e].0;
+                                centers[a] + port_offset(items, a, true)
+                                    - port_offset(items, v, false)
+                            } else {
+                                let b = expanded[e].1;
+                                centers[b] + port_offset(items, b, false)
+                                    - port_offset(items, v, true)
+                            }
+                        })
                         .sum::<f64>()
                         / neighbors.len() as f64
                 };
@@ -211,16 +255,31 @@ pub(crate) fn draw(
             }
         }
     }
+    if options.alignment_sweeps > 0 {
+        Alignment {
+            items,
+            sizes: &sizes,
+            layers: &layers,
+            edges: &expanded,
+            incoming: &incoming,
+            outgoing: &outgoing,
+            original_edges: edges,
+        }
+        .straighten(&mut centers, options.node_spacing);
+    }
     let min_x = (0..sizes.len())
         .map(|v| centers[v] - sizes[v].width / 2.0)
         .fold(f64::INFINITY, f64::min);
+    let gap = options
+        .layer_spacing
+        .max(2.0 * options.port_stub_length + options.edge_spacing);
     let mut heights = vec![0.0f64; layers_count];
     for (v, size) in sizes.iter().enumerate() {
         heights[rank[v]] = heights[rank[v]].max(size.height);
     }
     let mut tops = vec![0.0; layers_count];
     for r in 1..layers_count {
-        tops[r] = tops[r - 1] + heights[r - 1] + options.layer_spacing;
+        tops[r] = tops[r - 1] + heights[r - 1] + gap;
     }
     let mut positions = Vec::with_capacity(sizes.len());
     let mut right: f64 = 0.0;
@@ -232,71 +291,108 @@ pub(crate) fn draw(
         });
         right = right.max(x + sizes[v].width);
     }
-    let port = |v: usize, output: bool| Point {
-        x: positions[v].x
-            + if v < n {
-                if output {
+    let center = |v: usize| positions[v].x + sizes[v].width / 2.0;
+    let mut envelope = Envelope::new(layers_count);
+    for v in 0..sizes.len() {
+        envelope.include(rank[v], positions[v].x, positions[v].x + sizes[v].width);
+    }
+    envelope.build();
+    let mut exterior = Vec::new();
+    for (e, chain) in chains.iter().enumerate() {
+        if chain.is_empty() {
+            let (a, b) = edges[e];
+            let from_y = tops[rank[a]] + heights[rank[a]] + options.port_stub_length.max(gap / 3.0);
+            let to_y = tops[rank[b]] - options.port_stub_length.max(gap / 3.0);
+            exterior.push((from_y.min(to_y), from_y.max(to_y), e, from_y, to_y));
+        }
+    }
+    exterior.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+    let mut lanes = [Lanes::default(), Lanes::default()];
+    let mut lane_x = vec![0.0; edges.len()];
+    for &(low, high, e, _, _) in &exterior {
+        let (a, b) = edges[e];
+        let (left, right) = envelope.query(rank[a].min(rank[b]), rank[a].max(rank[b]) + 1);
+        let candidates = [
+            left - (lanes[0].next(low, options.edge_spacing) + 1) as f64 * options.edge_spacing,
+            right + (lanes[1].next(low, options.edge_spacing) + 1) as f64 * options.edge_spacing,
+        ];
+        let cost = |x: f64| (x - center(a)).abs() + (x - center(b)).abs();
+        let side = usize::from(cost(candidates[1]) <= cost(candidates[0]));
+        lanes[side].occupy(high);
+        lane_x[e] = candidates[side];
+    }
+    let incoming_edges = Adjacency::new(n, edges, true, false);
+    let mut start_x = vec![0.0; edges.len()];
+    let mut end_x = start_x.clone();
+    let mut sorted = Vec::new();
+    for v in 0..n {
+        for output in [true, false] {
+            let incident = if output {
+                adj.at(v)
+            } else {
+                incoming_edges.at(v)
+            };
+            sorted.clear();
+            sorted.extend_from_slice(incident);
+            let neighbor_x = |e: usize| {
+                let chain = &chains[e];
+                if chain.is_empty() {
+                    lane_x[e]
+                } else {
+                    center(chain[if output { 1 } else { chain.len() - 2 }])
+                }
+            };
+            sorted
+                .sort_unstable_by(|&a, &b| neighbor_x(a).total_cmp(&neighbor_x(b)).then(a.cmp(&b)));
+            for (i, &e) in sorted.iter().enumerate() {
+                let offset = if items[v].node && sorted.len() > 1 {
+                    sizes[v].width * ((i + 1) as f64 / (sorted.len() + 1) as f64)
+                } else if output {
                     items[v].output
                 } else {
                     items[v].input
-                }
-            } else {
-                sizes[v].width / 2.0
-            },
-        y: positions[v].y + if output { sizes[v].height } else { 0.0 },
-    };
-    let mut routes = vec![Vec::new(); edges.len()];
-    let mut exterior = Vec::new();
-    for (e, chain) in chains.iter().enumerate() {
-        let (a, b) = edges[e];
-        if chain.is_empty() {
-            let from_y = tops[rank[a]] + heights[rank[a]] + options.layer_spacing / 3.0;
-            let to_y = tops[rank[b]] - options.layer_spacing / 3.0;
-            exterior.push((from_y.min(to_y), from_y.max(to_y), e, from_y, to_y));
-        } else {
-            for pair in chain.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let start = port(a, true);
-                let end = port(b, false);
-                let mid = (tops[rank[a]] + heights[rank[a]] + tops[rank[b]]) / 2.0;
-                for p in [
-                    start,
-                    Point { x: start.x, y: mid },
-                    Point { x: end.x, y: mid },
-                    end,
-                ] {
-                    add(&mut routes[e], p);
+                };
+                if output {
+                    start_x[e] = positions[v].x + offset;
+                } else {
+                    end_x[e] = positions[v].x + offset;
                 }
             }
         }
     }
-    exterior.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-    let mut occupied = BinaryHeap::<Reverse<(OrderedFloat, usize)>>::new();
-    let mut free = BinaryHeap::<Reverse<usize>>::new();
-    let mut lanes = 0;
+    let port = |v: usize, e: usize, output: bool| Point {
+        x: if v < n {
+            if output { start_x[e] } else { end_x[e] }
+        } else {
+            center(v)
+        },
+        y: positions[v].y + if output { sizes[v].height } else { 0.0 },
+    };
+    let mut routes = vec![Vec::new(); edges.len()];
+    for (e, chain) in chains.iter().enumerate() {
+        for pair in chain.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let start = port(a, e, true);
+            let end = port(b, e, false);
+            let mid = (tops[rank[a]] + heights[rank[a]] + tops[rank[b]]) / 2.0;
+            for p in [
+                start,
+                Point { x: start.x, y: mid },
+                Point { x: end.x, y: mid },
+                end,
+            ] {
+                add(&mut routes[e], p);
+            }
+        }
+    }
     let mut min_y: f64 = 0.0;
     let mut max_y = tops[layers_count - 1] + heights[layers_count - 1];
+    let mut left: f64 = 0.0;
     for (low, high, e, from_y, to_y) in exterior {
-        while occupied
-            .peek()
-            .is_some_and(|Reverse((end, _))| end.0 + options.edge_spacing < low)
-        {
-            let Reverse((_, lane)) = occupied.pop().unwrap();
-            free.push(Reverse(lane));
-        }
-        let lane = free.pop().map_or_else(
-            || {
-                let lane = lanes;
-                lanes += 1;
-                lane
-            },
-            |Reverse(lane)| lane,
-        );
-        occupied.push(Reverse((OrderedFloat(high), lane)));
-        let x = right + (lane + 1) as f64 * options.edge_spacing;
         let (a, b) = edges[e];
-        let start = port(a, true);
-        let end = port(b, false);
+        let x = lane_x[e];
+        let start = port(a, e, true);
+        let end = port(b, e, false);
         for p in [
             start,
             Point {
@@ -312,16 +408,17 @@ pub(crate) fn draw(
         }
         min_y = min_y.min(low);
         max_y = max_y.max(high);
+        left = left.min(x - options.edge_spacing);
+        right = right.max(x);
     }
-    // Terminals have no feedback edges, so their ports stay on the box boundary.
-    if min_y < 0.0 {
-        for p in &mut positions {
+    for p in &mut positions {
+        p.x -= left;
+        p.y -= min_y;
+    }
+    for route in &mut routes {
+        for p in route {
+            p.x -= left;
             p.y -= min_y;
-        }
-        for route in &mut routes {
-            for p in route {
-                p.y -= min_y;
-            }
         }
     }
     positions.truncate(n);
@@ -329,9 +426,85 @@ pub(crate) fn draw(
         positions,
         routes,
         size: Size {
-            width: right + (lanes + 1) as f64 * options.edge_spacing,
+            width: right - left + options.edge_spacing,
             height: max_y - min_y,
         },
+    }
+}
+
+#[derive(Default)]
+struct Lanes {
+    occupied: BinaryHeap<Reverse<(OrderedFloat, usize)>>,
+    free: BinaryHeap<Reverse<usize>>,
+    count: usize,
+}
+impl Lanes {
+    fn next(&mut self, low: f64, spacing: f64) -> usize {
+        while self
+            .occupied
+            .peek()
+            .is_some_and(|Reverse((end, _))| end.0 + spacing < low)
+        {
+            let Reverse((_, lane)) = self.occupied.pop().unwrap();
+            self.free.push(Reverse(lane));
+        }
+        self.free.peek().map_or(self.count, |Reverse(lane)| *lane)
+    }
+    fn occupy(&mut self, high: f64) {
+        let lane = self.free.pop().map_or_else(
+            || {
+                let lane = self.count;
+                self.count += 1;
+                lane
+            },
+            |Reverse(lane)| lane,
+        );
+        self.occupied.push(Reverse((OrderedFloat(high), lane)));
+    }
+}
+
+struct Envelope {
+    width: usize,
+    ranges: Vec<(f64, f64)>,
+}
+impl Envelope {
+    fn new(n: usize) -> Self {
+        let width = n.next_power_of_two();
+        Self {
+            width,
+            ranges: vec![(f64::INFINITY, f64::NEG_INFINITY); width * 2],
+        }
+    }
+    fn include(&mut self, rank: usize, left: f64, right: f64) {
+        let range = &mut self.ranges[self.width + rank];
+        range.0 = range.0.min(left);
+        range.1 = range.1.max(right);
+    }
+    fn build(&mut self) {
+        for i in (1..self.width).rev() {
+            let (a, b) = (self.ranges[i * 2], self.ranges[i * 2 + 1]);
+            self.ranges[i] = (a.0.min(b.0), a.1.max(b.1));
+        }
+    }
+    fn query(&self, mut start: usize, mut end: usize) -> (f64, f64) {
+        start += self.width;
+        end += self.width;
+        let mut result = (f64::INFINITY, f64::NEG_INFINITY);
+        while start < end {
+            if start % 2 == 1 {
+                result.0 = result.0.min(self.ranges[start].0);
+                result.1 = result.1.max(self.ranges[start].1);
+                start += 1;
+            }
+            if end % 2 == 1 {
+                end -= 1;
+                result.0 = result.0.min(self.ranges[end].0);
+                result.1 = result.1.max(self.ranges[end].1);
+            }
+            start /= 2;
+            end /= 2;
+        }
+        result
     }
 }
 

@@ -329,12 +329,35 @@ pub(crate) fn decompose(n: usize, edges: &[(usize, usize)], root: usize) -> Regi
 }
 
 impl Regions {
-    pub fn remove_trivial(&mut self) {
+    pub fn compact(&mut self, reachable: &[bool], edges: &[(usize, usize)]) {
+        let mut self_loop = vec![false; self.owner.len()];
+        for &(a, b) in edges {
+            if a == b {
+                self_loop[a] = true;
+            }
+        }
+        let mut bands = vec![0u8; self.regions.len()];
+        for (v, &r) in self.owner.iter().enumerate().take(reachable.len()) {
+            bands[r] |= if reachable[v] { 1 } else { 2 };
+        }
+        // Keep the shared exit outside both the main flow and the unreachable band.
+        if reachable.iter().any(|&seen| !seen) {
+            bands[self.owner[reachable.len() + 1]] |= 4;
+        }
+        for r in (1..self.regions.len()).rev() {
+            bands[self.regions[r].parent] |= bands[r];
+        }
         let mut remap = vec![0; self.regions.len()];
         let mut compact = Vec::<Region>::new();
         for (r, region) in self.regions.iter().enumerate() {
             let parent = remap[region.parent];
-            if r != 0 && region.children.is_empty() && region.nodes.len() <= 1 {
+            if r != 0
+                && ((bands[r] & 3) == 3
+                    || (bands[r] & 4) != 0
+                    || (region.children.is_empty()
+                        && region.nodes.len() <= 1
+                        && !region.nodes.iter().any(|&v| self_loop[v])))
+            {
                 remap[r] = parent;
                 compact[parent].nodes.extend_from_slice(&region.nodes);
             } else {
@@ -404,7 +427,7 @@ mod tests {
                 seed ^= seed << 17;
                 edges.push((a, seed as usize % n));
             }
-            crate::graph::normalize(n, &mut edges);
+            crate::graph::normalize(n, &mut edges, None);
             let classes = cycle_classes(n + 2, &edges, n);
             for a in 0..edges.len() {
                 for b in a + 1..edges.len() {
@@ -434,7 +457,7 @@ mod tests {
                 seed ^= seed << 17;
                 edges.push((a, seed as usize % n));
             }
-            crate::graph::normalize(n, &mut edges);
+            crate::graph::normalize(n, &mut edges, None);
             let tree = decompose(n + 2, &edges, n);
             for (r, region) in tree.regions.iter().enumerate().skip(1) {
                 let contains = |v: usize| {

@@ -91,7 +91,7 @@ impl Adjacency {
 }
 
 /// Connect source and sink SCCs to virtual terminals, including closed loops.
-pub(crate) fn normalize(n: usize, edges: &mut Vec<(usize, usize)>) {
+pub(crate) fn normalize(n: usize, edges: &mut Vec<(usize, usize)>, entry: Option<usize>) {
     let out = Adjacency::new(n, edges, false, false);
     let incoming = Adjacency::new(n, edges, true, false);
     let mut seen = vec![false; n];
@@ -148,8 +148,12 @@ pub(crate) fn normalize(n: usize, edges: &mut Vec<(usize, usize)>) {
             sink[component[a]] = false;
         }
     }
+    if let Some(entry) = entry {
+        reps[component[entry]] = entry;
+        edges.push((n, entry));
+    }
     for (c, &v) in reps.iter().enumerate() {
-        if source[c] {
+        if source[c] && Some(v) != entry {
             edges.push((n, v));
         }
         if sink[c] {
@@ -157,4 +161,21 @@ pub(crate) fn normalize(n: usize, edges: &mut Vec<(usize, usize)>) {
         }
     }
     edges.push((n + 1, n));
+}
+
+pub(crate) fn reachable(n: usize, edges: &[(usize, usize)], entry: usize) -> Vec<bool> {
+    let out = Adjacency::new(n, edges, false, false);
+    let mut reached = vec![false; n];
+    let mut stack = vec![entry];
+    reached[entry] = true;
+    while let Some(v) = stack.pop() {
+        for &e in out.at(v) {
+            let w = edges[e].1;
+            if !reached[w] {
+                reached[w] = true;
+                stack.push(w);
+            }
+        }
+    }
+    reached
 }

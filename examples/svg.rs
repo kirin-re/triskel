@@ -32,16 +32,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         graph.add_edge(NodeId(a), NodeId(b))?;
     }
-    let drawing = layout(&graph, &Options::default())?;
+    let options = Options {
+        entry: Some(NodeId(0)),
+        ..Options::default()
+    };
+    let drawing = layout(&graph, &options)?;
     let mut svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}"><defs><marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker></defs><rect width="100%" height="100%" fill="#f8fafc"/>"##,
         drawing.size.width, drawing.size.height, drawing.size.width, drawing.size.height
     );
     for region in drawing.regions.iter().skip(1) {
         let r = region.bounds;
+        let stroke = if region.is_loop { "#a78bfa" } else { "#93c5fd" };
         write!(
             svg,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" rx="8" fill="#dbeafe" fill-opacity="0.2" stroke="#93c5fd" stroke-dasharray="4 4"/>"##,
+            r##"<rect x="{}" y="{}" width="{}" height="{}" rx="8" fill="#dbeafe" fill-opacity="0.2" stroke="{stroke}" stroke-dasharray="4 4"/>"##,
             r.origin.x, r.origin.y, r.size.width, r.size.height
         )?;
     }
