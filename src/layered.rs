@@ -1,6 +1,6 @@
 use crate::{Options, Point, Size, graph::Adjacency};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use alloc::{collections::BinaryHeap, vec, vec::Vec};
+use core::cmp::Reverse;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Item {
@@ -48,7 +48,7 @@ pub(crate) fn draw(
     let mut order = Vec::with_capacity(n);
     let mut stack = Vec::new();
     let first = terminals.map_or(0, |(a, _)| a);
-    for root in std::iter::once(first).chain(0..n) {
+    for root in core::iter::once(first).chain(0..n) {
         if state[root] != 0 {
             continue;
         }
@@ -339,12 +339,12 @@ pub(crate) fn draw(
 struct OrderedFloat(f64);
 impl Eq for OrderedFloat {}
 impl PartialOrd for OrderedFloat {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 impl Ord for OrderedFloat {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.0.total_cmp(&other.0)
     }
 }

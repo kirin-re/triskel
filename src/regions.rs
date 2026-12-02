@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Cycle equivalence follows Johnson et al. and Triskel's SESE implementation.
 use crate::graph::Adjacency;
+use alloc::{vec, vec::Vec};
 
 const NONE: usize = usize::MAX;
 
@@ -115,7 +116,7 @@ pub(crate) fn cycle_classes(n: usize, edges: &[(usize, usize)], root: usize) -> 
             } else {
                 hi2 = hi2.min(hi[w]);
             }
-            brackets.append(&mut list, std::mem::take(&mut lists[w]));
+            brackets.append(&mut list, core::mem::take(&mut lists[w]));
         }
         for &e in adj.at(v) {
             let (a, b) = edges[e];

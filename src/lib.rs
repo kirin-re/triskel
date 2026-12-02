@@ -11,14 +11,18 @@
 //! assert!(drawing.edge_points(edge).unwrap().len() >= 2);
 //! # Ok::<(), triskel::Error>(())
 //! ```
+#![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod graph;
 mod layered;
 mod regions;
 
+use alloc::{vec, vec::Vec};
+use core::{fmt, ops::Range};
 pub use graph::Graph;
-use std::{fmt, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
@@ -86,7 +90,7 @@ impl fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// A region's bounds include its descendants. Region zero is the root.
 #[derive(Clone, Debug, PartialEq)]

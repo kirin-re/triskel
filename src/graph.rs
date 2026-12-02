@@ -1,4 +1,5 @@
 use crate::{EdgeId, Error, NodeId, Size};
+use alloc::{vec, vec::Vec};
 
 /// A directed multigraph. IDs remain stable as nodes and edges are added.
 #[derive(Clone, Debug, Default)]
